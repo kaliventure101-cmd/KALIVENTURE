@@ -7,7 +7,12 @@ const { hasUserPreferences, recommendDestinations } = require('./recommendationE
 const { publicDestinationImageUrl } = require('./destinationImageUrl');
 const { getDirections } = require('./directionsService');
 const { formatAdminReview, formatPublicReview } = require('./reviewerData');
-const { loadPlaceReviewRatings, mergePlaceRatings } = require('./placeRatings');
+const {
+  isMissingHiddenColumn,
+  loadAdminPlaceReviewSummaries,
+  loadPlaceReviewRatings,
+  mergePlaceRatings,
+} = require('./placeRatings');
 
 const { SUPABASE_URL, SUPABASE_SECRET_KEY, PORT = 4000 } = process.env;
 if (!SUPABASE_URL || !SUPABASE_SECRET_KEY) {
@@ -52,6 +57,49 @@ async function loadReviewUserData(userIds, includeEmail = false) {
     page += 1;
   }
   return usersById;
+}
+
+async function loadPublicReviewRows(destinationId) {
+  const pageSize = 1000;
+  const reviews = [];
+  for (let offset = 0; ; offset += pageSize) {
+    const makeQuery = (filterHidden) => {
+      let query = supabase
+        .from('place_reviews')
+        .select('id, destination_id, user_id, rating, comment, created_at')
+        .eq('destination_id', destinationId);
+      if (filterHidden) query = query.eq('is_hidden', false);
+      return query
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
+        .range(offset, offset + pageSize - 1);
+    };
+
+    let result = await makeQuery(true);
+    if (isMissingHiddenColumn(result.error)) result = await makeQuery(false);
+    if (result.error) throw result.error;
+    reviews.push(...(result.data || []));
+    if (!result.data || result.data.length < pageSize) break;
+  }
+  return reviews;
+}
+
+async function loadAdminReviewPage(destinationId, offset, pageSize) {
+  const makeQuery = (includeHiddenColumn) => supabase
+    .from('place_reviews')
+    .select(
+      `id, destination_id, user_id, rating, comment, created_at${includeHiddenColumn ? ', is_hidden' : ''}`,
+      { count: 'exact' },
+    )
+    .eq('destination_id', destinationId)
+    .order('created_at', { ascending: false })
+    .order('id', { ascending: false })
+    .range(offset, offset + pageSize - 1);
+
+  let result = await makeQuery(true);
+  if (isMissingHiddenColumn(result.error)) result = await makeQuery(false);
+  if (result.error) throw result.error;
+  return result;
 }
 
 function insideKalibo(latitude, longitude) {
@@ -259,33 +307,16 @@ app.get('/api/places', async (_request, response) => {
 });
 
 app.get('/api/reviews/:destinationId', async (request, response) => {
-  const reviews = [];
-  const pageSize = 5000;
-  let offset = 0;
-  while (true) {
-    const { data, error } = await supabase
-      .from('place_reviews')
-      .select('id, destination_id, user_id, rating, comment, created_at')
-      .eq('destination_id', request.params.destinationId)
-      .order('created_at', { ascending: false })
-      .range(offset, offset + pageSize - 1);
-    if (error) return response.status(500).json({ error: 'Could not load reviews.' });
-    reviews.push(...(data || []));
-    if (!data || data.length < pageSize) break;
-    offset += pageSize;
-  }
-  const uniqueReviews = new Map();
-  reviews.forEach((review) => uniqueReviews.set(String(review.id), review));
-  const publicReviews = Array.from(uniqueReviews.values());
-  let reviewUsers = new Map();
   try {
-    reviewUsers = await loadReviewUserData(publicReviews.map((review) => review.user_id));
-  } catch (_error) {
-    return response.status(500).json({ error: 'Could not load reviewer names.' });
+    const reviews = await loadPublicReviewRows(request.params.destinationId);
+    const reviewUsers = await loadReviewUserData(reviews.map((review) => review.user_id));
+    return response.json(reviews.map((review) => (
+      formatPublicReview(review, reviewUsers.get(String(review.user_id)))
+    )));
+  } catch (error) {
+    console.error('Could not load public place reviews.', { code: error.code, message: error.message });
+    return response.status(500).json({ error: 'Could not load reviews.' });
   }
-  return response.json(publicReviews.map((review) => (
-    formatPublicReview(review, reviewUsers.get(String(review.user_id)))
-  )));
 });
 
 app.post('/api/reviews', requireUser, async (request, response) => {
@@ -299,7 +330,7 @@ app.post('/api/reviews', requireUser, async (request, response) => {
     user_id: request.currentUser.id,
     rating: numericRating,
     comment: comment.trim(),
-  }).select('id, destination_id, user_id, rating, comment, created_at').single();
+  }).select('id').single();
   if (error) {
     console.error('Could not save place review to Supabase.', {
       code: error.code,
@@ -313,7 +344,19 @@ app.post('/api/reviews', requireUser, async (request, response) => {
         : 'Could not save your review. Check the API server logs for the database error.',
     });
   }
-  return response.status(201).json({ review: data });
+  const { data: publicReview, error: publicReviewError } = await supabase
+    .from('place_reviews')
+    .select('id, destination_id, user_id, rating, comment, created_at')
+    .eq('id', data.id)
+    .single();
+  if (publicReviewError) {
+    console.error('Could not load the newly submitted public review.', {
+      code: publicReviewError.code,
+      message: publicReviewError.message,
+    });
+    return response.status(500).json({ error: 'Your review was saved, but could not be displayed yet.' });
+  }
+  return response.status(201).json({ review: formatPublicReview(publicReview, request.currentUser) });
 });
 
 async function requireAdmin(request, response, next) {
@@ -359,48 +402,52 @@ app.get('/api/admin/categories', requireAdmin, async (_request, response) => {
   return response.json({ categories: data || [] });
 });
 
-app.get('/api/admin/reviews', requireAdmin, async (_request, response) => {
-  const reviews = [];
-  const pageSize = 5000;
-  let offset = 0;
-  while (true) {
-    const { data, error } = await supabase
-      .from('place_reviews')
-      .select('id, destination_id, user_id, rating, comment, created_at')
-      .order('created_at', { ascending: false })
-      .range(offset, offset + pageSize - 1);
-  if (error) return response.status(500).json({ error: 'Could not load place reviews.' });
-    reviews.push(...(data || []));
-    if (!data || data.length < pageSize) break;
-    offset += pageSize;
+app.get('/api/admin/reviews', requireAdmin, async (request, response) => {
+  const destinationId = request.query.destination_id;
+  if (!destinationId) {
+    try {
+      const places = await loadAdminPlaceReviewSummaries(supabase);
+      return response.json({
+        places,
+        reviewTotal: places.reduce((total, place) => total + place.review_count, 0),
+      });
+    } catch (error) {
+      console.error('Could not load admin place review summaries.', { code: error.code, message: error.message });
+      const errorCode = /^[A-Z0-9]+$/.test(String(error.code || '')) ? error.code : 'unknown';
+      return response.status(500).json({
+        error: `Could not load place reviews (API error ${errorCode}).`,
+      });
+    }
   }
 
-  const destinations = [];
-  let destinationOffset = 0;
-  while (true) {
-    const { data, error } = await supabase
-      .from('destinations')
-      .select('id, name')
-      .range(destinationOffset, destinationOffset + pageSize - 1);
-    if (error) return response.status(500).json({ error: 'Could not load review destinations.' });
-    destinations.push(...(data || []));
-    if (!data || data.length < pageSize) break;
-    destinationOffset += pageSize;
+  const offset = Number.parseInt(request.query.offset || '0', 10);
+  if (!Number.isInteger(offset) || offset < 0) {
+    return response.status(400).json({ error: 'Review offset is invalid.' });
   }
-  const destinationNames = new Map((destinations || []).map((place) => [String(place.id), place.name]));
+  const pageSize = 20;
+  let reviewPage;
+  try {
+    reviewPage = await loadAdminReviewPage(destinationId, offset, pageSize);
+  } catch (error) {
+    console.error('Could not load a destination review page.', { code: error.code, message: error.message });
+    return response.status(500).json({ error: 'Could not load place reviews.' });
+  }
+  const { data: reviews, count } = reviewPage;
+
   let reviewUsers = new Map();
   try {
-    reviewUsers = await loadReviewUserData(reviews.map((review) => review.user_id), true);
+    reviewUsers = await loadReviewUserData((reviews || []).map((review) => review.user_id), true);
   } catch (_error) {
     return response.status(500).json({ error: 'Could not load review user names.' });
   }
   return response.json({
-    reviews: Array.from(new Map(reviews.map((review) => [String(review.id), review])).values())
-      .map((review) => formatAdminReview(
-        review,
-        reviewUsers.get(String(review.user_id)),
-        destinationNames.get(String(review.destination_id)),
-      )),
+    reviews: (reviews || []).map((review) => formatAdminReview(
+      { ...review, is_hidden: Boolean(review.is_hidden) },
+      reviewUsers.get(String(review.user_id)),
+      '',
+    )),
+    total: count || 0,
+    hasMore: offset + (reviews || []).length < (count || 0),
   });
 });
 
@@ -480,7 +527,23 @@ app.patch('/api/admin/reviews/:reviewId', requireAdmin, async (request, response
   if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(request.params.reviewId)) {
     return response.status(400).json({ error: 'Review ID is invalid.' });
   }
-  const { rating, comment } = request.body || {};
+  const { rating, comment, action } = request.body || {};
+  if (action === 'hide' || action === 'restore') {
+    const { data, error } = await supabase
+      .from('place_reviews')
+      .update({ is_hidden: action === 'hide' })
+      .eq('id', request.params.reviewId)
+      .select('id, destination_id, user_id, rating, comment, created_at, is_hidden')
+      .maybeSingle();
+    if (isMissingHiddenColumn(error)) {
+      return response.status(503).json({
+        error: 'Review moderation is not configured. Apply the review moderation database migration.',
+      });
+    }
+    if (error) return response.status(500).json({ error: 'Could not update this review.' });
+    if (!data) return response.status(404).json({ error: 'Review not found.' });
+    return response.json({ review: data });
+  }
   const numericRating = Number(rating);
   if (!Number.isInteger(numericRating) || numericRating < 1 || numericRating > 5
     || typeof comment !== 'string' || !comment.trim() || comment.length > 1000) {
@@ -643,7 +706,13 @@ app.get('/api/admin/places', requireAdmin, async (_request, response) => {
     offset += pageSize;
   }
   try {
-    return response.json({ places: mergePlaceRatings(places, await loadPlaceReviewRatings(supabase)) });
+    const ratedPlaces = mergePlaceRatings(places, await loadPlaceReviewRatings(supabase));
+    return response.json({
+      places: ratedPlaces.map((place) => ({
+        ...place,
+        image_url: publicDestinationImageUrl(place.image_url, SUPABASE_URL),
+      })),
+    });
   } catch (error) {
     console.error('Could not load admin destination review ratings.', { code: error.code, message: error.message });
     return response.status(500).json({ error: 'Could not load destination ratings.' });
@@ -718,7 +787,9 @@ app.post('/api/admin/places', requireAdmin, async (request, response) => {
     is_published: true,
   }).select('id, name, category, distance, address, latitude, longitude, description, image_url, rating, reviews, average_rating, review_count, budget_options, group_size_options, time_options, is_published, created_at').single();
   if (error) return response.status(500).json({ error: 'Could not save this place. Make sure the database setup SQL has been applied.' });
-  return response.status(201).json({ place: data });
+  return response.status(201).json({
+    place: { ...data, image_url: publicDestinationImageUrl(data.image_url, SUPABASE_URL) },
+  });
 });
 
 app.patch('/api/admin/places/bulk-category', requireAdmin, async (request, response) => {
@@ -843,7 +914,9 @@ app.patch('/api/admin/places/:placeId', requireAdmin, async (request, response) 
     .maybeSingle();
   if (error) return response.status(500).json({ error: 'Could not update this destination.' });
   if (!data) return response.status(404).json({ error: 'Destination not found.' });
-  return response.json({ place: data });
+  return response.json({
+    place: { ...data, image_url: publicDestinationImageUrl(data.image_url, SUPABASE_URL) },
+  });
 });
 
 app.delete('/api/admin/places/:placeId', requireAdmin, async (request, response) => {
